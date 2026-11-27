@@ -59,6 +59,7 @@ class ArmCpu : public IOCPU {
   bool skipGic = false;
   bool diagnosePower = false;
   bool secondary = false;
+  bool bootInitialized = false;
   uint32_t logicalId = 0;
   bool mapGic (void);
   bool initDistributor (void);
@@ -196,7 +197,9 @@ volatile uint32_t armcpu_init_completed = 0;
 static void noteRegistered (void)
 {
   const ml_topology_info_t *topology = ml_get_topology_info ();
-  if (__atomic_add_fetch (&gRegisteredCores, 1U, __ATOMIC_ACQ_REL) == topology->num_cpus) {
+  unsigned edge = 0;
+  PE_parse_boot_argn ("armcpu-edge", &edge, sizeof (edge));
+  if (__atomic_add_fetch (&gRegisteredCores, 1U, __ATOMIC_ACQ_REL) == topology->num_cpus && edge != 0) {
     ml_cpu_init_completed ();
     armcpu_init_completed = 1;
   }
@@ -468,12 +471,7 @@ bool ArmCpu::start (IOService *provider)
   info.log_id = logicalId;
   info.cluster_id = static_cast<uint32_t> (ml_get_cluster_number (physical));
   info.cluster_type = clusterType (physical);
-  perfmon_interrupt_handler_func pmi = nullptr;
-  kern_return_t status = ml_processor_register (&info, &machProcessor, &ipi_handler, &pmi);
-  if (status != KERN_SUCCESS) { panic ("ArmCpu: CPU %u registration failed: %d", logicalId, status); }
   setCPUNumber (info.log_id);
-  armcpu_registered = 1;
-  noteRegistered ();
   unsigned smp = 0;
   PE_parse_boot_argn ("sheng-smp", &smp, sizeof (smp));
   gSmpWanted = smp != 0;
@@ -492,7 +490,14 @@ bool ArmCpu::start (IOService *provider)
     panic ("ArmCpu: CPU IRQ action registration failed");
   }
   gController = controller;
-  initCPU (true);
+  // Newer kernels boot the processor from ml_processor_register, which calls initCPU and enables the GIC and
+  // timer; the handler above must already be installed. Older kernels leave initCPU to the driver.
+  perfmon_interrupt_handler_func pmi = nullptr;
+  kern_return_t status = ml_processor_register (&info, &machProcessor, &ipi_handler, &pmi);
+  if (status != KERN_SUCCESS) { panic ("ArmCpu: CPU %u registration failed: %d", logicalId, status); }
+  armcpu_registered = 1;
+  noteRegistered ();
+  if (!bootInitialized) { initCPU (true); }
   registerService ();
   __atomic_store_n (&gBootRegistered, 1U, __ATOMIC_RELEASE);
   drainPending ();
@@ -611,12 +616,14 @@ void ArmCpu::initCPU (bool boot)
     // Explicit A/B hardware diagnostic: do not touch GIC MMIO or enable an
     // interrupt source. CPU registration still happens; the timer is left off.
     setCPUState (kIOCPUStateRunning);
+    bootInitialized = true;
     return;
   }
   enableGic ();
   if (gSpiIpi) { spiIpiConfigure (gDist, logicalId, affinity); }
   enableCPUTimeBase (true);
   setCPUState (kIOCPUStateRunning);
+  bootInitialized = true;
   if (gSelfIpi) { signalCPU (this); }
 }
 
